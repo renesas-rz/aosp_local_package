@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<manifest>
+  <!-- Using for sync Renesas AOSP used repo -->
+  <project path="bootable/recovery" name="android_bootable_recovery" remote="rzg_android" revision="android-15.0.0_r23" />
+  <project path="build/soong" name="android_build_soong" remote="rzg_android" revision="android-15.0.0_r23" >
+    <linkfile src="root.bp" dest="Android.bp" />
+    <linkfile src="bootstrap.bash" dest="bootstrap.bash" />
+  </project>
+  <project path="development" name="android_development" remote="rzg_android" revision="android-15.0.0_r23" />
+  <project path="external/wpa_supplicant_8" name="android_external_wpa_supplicant_8" remote="rzg_android" revision="android-15.0.0_r23" />
+  <project path="external/minigbm" name="android_external_minigbm" remote="rzg_android" revision="android-15.0.0_r23" />
+  <project path="external/mesa3d" name="android_external_mesa3d" remote="rzg_android" revision="mesa-24.3.3_android15" />
+  <project path="frameworks/av" name="android_frameworks_av" remote="rzg_android" revision="android-15.0.0_r23" />
+  <project path="frameworks/base" name="android_frameworks_base" remote="rzg_android" revision="android-15.0.0_r23" />
+  <project path="frameworks/native" name="android_frameworks_native" remote="rzg_android" revision="android-15.0.0_r23" />
+  <project path="frameworks/opt/net/wifi" name="android_frameworks_opt_net_wifi" remote="rzg_android" revision="android-15.0.0_r23" />
+  <project path="hardware/google/gchips" name="android_hardware_google_gchips" remote="rzg_android" revision="android-15.0.0_r23" />
+  <project path="hardware/interfaces" name="android_hardware_interfaces" remote="rzg_android" revision="android-15.0.0_r23" />
+  <project path="packages/apps/Camera2" name="android_packages_apps_Camera2" remote="rzg_android" revision="android-15.0.0_r23" />
+  <project path="packages/apps/Gallery2" name="android_packages_apps_Gallery2" remote="rzg_android" revision="android-15.0.0_r23" />
+  <project path="packages/apps/TvSettings" name="android_packages_apps_TvSettings" remote="rzg_android" revision="android-15.0.0_r23" />
+  <project path="packages/services/Mtp" name="android_packages_services_Mtp" remote="rzg_android" revision="android-15.0.0_r23" />
+  <project path="packages/modules/adb" name="android_packages_modules_adb" remote="rzg_android" revision="android-15.0.0_r23" />
+  <project path="packages/modules/Bluetooth" name="android_packages_modules_Bluetooth" remote="rzg_android" revision="android-15.0.0_r23" />
+  <project path="platform_testing" name="android_platform_testing" remote="rzg_android" revision="android-15.0.0_r23" />
+  <project path="prebuilts/build-tools" name="android_prebuilts_build-tools" remote="rzg_android" revision="android-15.0.0_r23" />
+  <project path="system/core" name="android_system_core" remote="rzg_android" revision="android-15.0.0_r23" />
+  <project path="system/media" name="android_system_media" remote="rzg_android" revision="android-15.0.0_r23" />
+  <project path="system/memory/libdmabufheap" name="android_system_memory_libdmabufheap" remote="rzg_android" revision="android-15.0.0_r23" />
+  <project path="system/sepolicy" name="android_system_sepolicy" remote="rzg_android" revision="android-15.0.0_r23" />
+  <project path="system/keymaster" name="android_system_keymaster" remote="rzg_android" revision="android-15.0.0_r23" />
+  <project path="device/generic/goldfish-opengl" name="android_device_generic_goldfish_opengl" remote="rzg_android" revision="android-15.0.0_r23" />
+  <project path="device/generic/goldfish" name="android_device_generic_goldfish" remote="rzg_android" revision="android-15.0.0_r23" />
+  <project path="external/toybox" name="android_external_toybox" remote="rzg_android" revision="android-15.0.0_r23" />
+  <project path="external/zstd" name="android_external_zstd" remote="rzg_android" revision="android-15.0.0_r23" />
+  <project path="external/v4l-utils" name="android_external_v4l-utils" remote="rzg_android" revision="android15-dev" />
+  <project path="external/libdisplay-info" name="external_libdisplay-info" remote="rzg_android" revision="android-15.0.0_r23" />
+</manifest>
