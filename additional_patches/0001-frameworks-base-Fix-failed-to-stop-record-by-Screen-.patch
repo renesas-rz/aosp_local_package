@@ -1,0 +1,418 @@
+From 086072b5fe97ca61fa9db606befde56da7367ad8 Mon Sep 17 00:00:00 2001
+From: Luan Duong <luan.duong.uj@renesas.com>
+Date: Fri, 17 Apr 2026 17:14:24 +0700
+Subject: [PATCH] frameworks: base: Fix failed to stop record by Screen Record
+
+This commit fixes:
+- Failed to save record file by Screen Record
+- Hanging GUI after hit Stop record
+=> By move to save files step to background,
+then no block GUI anymore
+- Be able to record continously one after one
+
+Signed-off-by: Luan Duong <luan.duong.uj@renesas.com>
+---
+ .../screenrecord/RecordingService.java        | 139 ++++++++++++++----
+ .../screenrecord/ScreenMediaRecorder.java     | 134 +++++++++++++----
+ 2 files changed, 215 insertions(+), 58 deletions(-)
+
+diff --git a/packages/SystemUI/src/com/android/systemui/screenrecord/RecordingService.java b/packages/SystemUI/src/com/android/systemui/screenrecord/RecordingService.java
+index f7b52719a4f4..d5d3af5d5763 100644
+--- a/packages/SystemUI/src/com/android/systemui/screenrecord/RecordingService.java
++++ b/packages/SystemUI/src/com/android/systemui/screenrecord/RecordingService.java
+@@ -105,6 +105,8 @@ public class RecordingService extends Service implements ScreenMediaRecorderList
+     protected final UserContextProvider mUserContextTracker;
+     protected int mNotificationId = NOTIF_BASE_ID;
+     private RecordingServiceStrings mStrings;
++    private boolean mIsStopping = false;
++    private boolean mIsRecordingActive = false;
+ 
+     @Inject
+     public RecordingService(RecordingController controller, @LongRunning Executor executor,
+@@ -189,6 +191,8 @@ public class RecordingService extends Service implements ScreenMediaRecorderList
+         UserHandle currentUser = new UserHandle(currentUserId);
+         switch (action) {
+             case ACTION_START:
++                // Reset stopping flag for new recording session
++                mIsStopping = false;
+                 // Get a unique ID for this recording's notifications
+                 mNotificationId = NOTIF_BASE_ID + (int) SystemClock.uptimeMillis();
+                 mAudioSource = ScreenRecordingAudioSource
+@@ -218,10 +222,12 @@ public class RecordingService extends Service implements ScreenMediaRecorderList
+                 );
+ 
+                 if (startRecording()) {
++                    mIsRecordingActive = true;
+                     updateState(true);
+                     createRecordingNotification();
+                     mUiEventLogger.log(Events.ScreenRecordEvent.SCREEN_RECORD_START);
+                 } else {
++                    mIsRecordingActive = false;
+                     updateState(false);
+                     createErrorStartingNotification(currentUser);
+                     stopForeground(STOP_FOREGROUND_DETACH);
+@@ -494,61 +500,135 @@ public class RecordingService extends Service implements ScreenMediaRecorderList
+     }
+ 
+     private void stopService(int userId, @StopReason int stopReason) {
++        // Prevent duplicate stops
++        if (mIsStopping) {
++            Log.d(getTag(), "Already stopping, ignoring");
++            return;
++        }
++        mIsStopping = true;
++        mIsRecordingActive = false;
++
+         if (userId == USER_ID_NOT_SPECIFIED) {
+             userId = mUserContextTracker.getUserContext().getUserId();
+         }
+-        UserHandle currentUser = new UserHandle(userId);
++        // Create final reference for use in inner class
++        final int finalUserId = userId;
++        final UserHandle currentUser = new UserHandle(finalUserId);
+         Log.d(getTag(), "notifying for user " + userId);
+         setTapsVisible(mOriginalShowTaps);
+-        try {
+-            if (getRecorder() != null) {
+-                getRecorder().end(stopReason);
+-            }
+-            saveRecording(userId);
+-        } catch (RuntimeException exception) {
+-            if (getRecorder() != null) {
+-                // RuntimeException could happen if the recording stopped immediately after starting
+-                // let's release the recorder and delete all temporary files in this case
+-                getRecorder().release();
++
++        // Update state immediately - UI responds right away
++        updateState(false);
++
++        // Capture the recorder instance before it can be overwritten
++        final ScreenMediaRecorder recorderToSave = getRecorder();
++        Log.d(getTag(), "=== Captured recorder: " + recorderToSave);
++
++        if (recorderToSave != null) {
++            try {
++                // Show processing notification immediately
++                mNotificationManager.notifyAsUser(null, mNotificationId,
++                        createProcessingNotification(), currentUser);
++
++                // End recording asynchronously with callback
++                recorderToSave.end(stopReason, new ScreenMediaRecorder.RecorderStopCallback() {
++                    @Override
++                    public void onRecorderStopped(boolean success) {
++                        Log.d(getTag(), "=== onRecorderStopped: success=" + success + ", recorder=" + recorderToSave);
++
++                        if (success) {
++                            // Now it's safe to save - file is ready
++                            saveRecording(finalUserId, recorderToSave);
++                        } else {
++                            // Recording failed to stop properly
++                            Log.e(getTag(), "MediaRecorder failed to stop properly");
++                            showErrorToast(R.string.screenrecord_save_error);
++                            createErrorSavingNotification(currentUser);
++                            recorderToSave.release();
++
++                            // Only stop service if no active recording
++                            if (!mIsRecordingActive) {
++                                stopForeground(STOP_FOREGROUND_DETACH);
++                                stopSelf();
++                            } else {
++                                stopForeground(STOP_FOREGROUND_DETACH);
++                            }
++                            mIsStopping = false;
++                        }
++                    }
++                });
++
++                Log.d(getTag(), "stopService: end() called with callback");
++            } catch (Exception e) {
++                Log.e(getTag(), "Error stopping recording", e);
++                e.printStackTrace();
++                showErrorToast(R.string.screenrecord_save_error);
++                createErrorSavingNotification(currentUser);
++                recorderToSave.release();
++
++                // Only stop service if no active recording
++                if (!mIsRecordingActive) {
++                    stopForeground(STOP_FOREGROUND_DETACH);
++                    stopSelf();
++                } else {
++                    stopForeground(STOP_FOREGROUND_DETACH);
++                }
++                mIsStopping = false;
+             }
+-            showErrorToast(R.string.screenrecord_save_error);
+-            Log.e(getTag(), "stopRecording called, but there was an error when ending"
+-                    + "recording");
+-            exception.printStackTrace();
+-            createErrorSavingNotification(currentUser);
+-        } catch (Throwable throwable) {
+-            if (getRecorder() != null) {
+-                // Something unexpected happen, SystemUI will crash but let's delete
+-                // the temporary files anyway
+-                getRecorder().release();
++        } else {
++            Log.w(getTag(), "stopService: recorder is null");
++            if (!mIsRecordingActive) {
++                stopForeground(STOP_FOREGROUND_DETACH);
++                stopSelf();
+             }
+-            throw new RuntimeException(throwable);
++            mIsStopping = false;
+         }
+-        updateState(false);
+-        stopForeground(STOP_FOREGROUND_DETACH);
+-        stopSelf();
+     }
+ 
+-    private void saveRecording(int userId) {
++    private void saveRecording(int userId, ScreenMediaRecorder recorder) {
+         UserHandle currentUser = new UserHandle(userId);
++
+         mNotificationManager.notifyAsUser(null, mNotificationId,
+                 createProcessingNotification(), currentUser);
+ 
+         mLongExecutor.execute(() -> {
+             try {
+                 Log.d(getTag(), "saving recording");
+-                SavedRecording savedRecording = getRecorder() != null ? getRecorder().save() : null;
++                SavedRecording savedRecording = recorder != null ? recorder.save() : null;
++                Log.d(getTag(), "=== SAVE: Save completed successfully");
++
+                 postGroupSummaryNotification(
+                         currentUser,
+                         strings().getSaveTitle(),
+                         GROUP_KEY_SAVED,
+                         NOTIF_GROUP_ID_SAVED);
+                 onRecordingSaved(savedRecording, currentUser);
++
+             } catch (IOException | IllegalStateException e) {
+                 Log.e(getTag(), "Error saving screen recording: " + e.getMessage());
+                 e.printStackTrace();
+                 showErrorToast(R.string.screenrecord_save_error);
+                 mNotificationManager.cancelAsUser(null, mNotificationId, currentUser);
++                createErrorSavingNotification(currentUser);
++            } finally {
++                Log.d(getTag(), "=== SAVE: Cleanup starting");
++
++                if (recorder != null) {
++                    recorder.release();
++                }
++
++                // Only stop service if no active recording
++                if (!mIsRecordingActive) {
++                    Log.d(getTag(), "=== SAVE: No active recording, stopping service");
++                    stopForeground(STOP_FOREGROUND_DETACH);
++                    stopSelf();
++                } else {
++                    Log.d(getTag(), "=== SAVE: Active recording exists, keeping service alive");
++                    stopForeground(STOP_FOREGROUND_DETACH);
++                }
++
++                mIsStopping = false;
++                Log.d(getTag(), "=== SAVE: Cleanup complete");
+             }
+         });
+     }
+@@ -614,6 +694,11 @@ public class RecordingService extends Service implements ScreenMediaRecorderList
+     @Override
+     public void onInfo(MediaRecorder mr, int what, int extra) {
+         Log.d(getTag(), "Media recorder info: " + what);
++        // Ignore if already stopping
++        if (mIsStopping) {
++            Log.d(getTag(), "Already stopping, ignoring onInfo");
++            return;
++        }
+         // Stop due to record reaching size limits so log as stopping due to error
+         Intent stopIntent = getStopIntent(this);
+         stopIntent.putExtra(EXTRA_STOP_REASON, StopReason.STOP_ERROR);
+diff --git a/packages/SystemUI/src/com/android/systemui/screenrecord/ScreenMediaRecorder.java b/packages/SystemUI/src/com/android/systemui/screenrecord/ScreenMediaRecorder.java
+index 510f849ff0ad..9f9bbdf37134 100644
+--- a/packages/SystemUI/src/com/android/systemui/screenrecord/ScreenMediaRecorder.java
++++ b/packages/SystemUI/src/com/android/systemui/screenrecord/ScreenMediaRecorder.java
+@@ -101,6 +101,10 @@ public class ScreenMediaRecorder extends MediaProjection.Callback {
+     private Context mContext;
+     ScreenMediaRecorderListener mListener;
+ 
++    public interface RecorderStopCallback {
++	void onRecorderStopped(boolean success);
++    }
++
+     public ScreenMediaRecorder(
+             Context context,
+             Handler handler,
+@@ -142,7 +146,10 @@ public class ScreenMediaRecorder extends MediaProjection.Callback {
+ 
+         File cacheDir = mContext.getCacheDir();
+         cacheDir.mkdirs();
+-        mTempVideoFile = File.createTempFile("temp", ".mp4", cacheDir);
++        // Create unique temp file with timestamp to avoid conflicts
++        String uniquePrefix = "temp_" + System.currentTimeMillis() + "_";
++        mTempVideoFile = File.createTempFile(uniquePrefix, ".mp4", cacheDir);
++        Log.d(TAG, "Created temp video file: " + mTempVideoFile.getAbsolutePath());
+ 
+         // Set up media recorder
+         mMediaRecorder = new MediaRecorder();
+@@ -208,8 +215,10 @@ public class ScreenMediaRecorder extends MediaProjection.Callback {
+         mMediaRecorder.setOnInfoListener((mr, what, extra) -> mListener.onInfo(mr, what, extra));
+         if (mAudioSource == INTERNAL ||
+                 mAudioSource == MIC_AND_INTERNAL) {
+-            mTempAudioFile = File.createTempFile("temp", ".aac",
+-                    mContext.getCacheDir());
++            String uniqueAudioPrefix = "temp_audio_" + System.currentTimeMillis() + "_";
++            mTempAudioFile = File.createTempFile(uniqueAudioPrefix, ".aac",
++                      mContext.getCacheDir());
++            Log.d(TAG, "Created temp audio file: " + mTempAudioFile.getAbsolutePath());
+             mAudio = new ScreenInternalAudioRecorder(mTempAudioFile.getAbsolutePath(),
+                     mMediaProjection, mAudioSource == MIC_AND_INTERNAL);
+         }
+@@ -331,34 +340,85 @@ public class ScreenMediaRecorder extends MediaProjection.Callback {
+     /**
+      * End screen recording, throws an exception if stopping recording failed
+      */
+-    void end(@StopReason int stopReason) throws IOException {
+-        Closer closer = new Closer();
+-
+-        // MediaRecorder might throw RuntimeException if stopped immediately after starting
+-        // We should remove the recording in this case as it will be invalid
+-        closer.register(mMediaRecorder::stop);
+-        closer.register(mMediaRecorder::release);
+-        closer.register(mInputSurface::release);
+-        closer.register(mVirtualDisplay::release);
+-        closer.register(() -> {
+-            if (stopReason == StopReason.STOP_UNKNOWN) {
+-                // Attempt to call MediaProjection#stop() even if it might have already been called.
+-                // If projection has already been stopped, then nothing will happen. Else, stop
+-                // will be logged as a manually requested stop from host app.
+-                mMediaProjection.stop();
+-            } else {
+-                // In any other case, the stop reason is related to the recorder, so pass it on here
+-                mMediaProjection.stop(stopReason);
++    void end(@StopReason int stopReason, @Nullable RecorderStopCallback callback) {
++        Log.d(TAG, "end recording - releasing display immediately");
++
++        // PHASE 1: Release display resources IMMEDIATELY (fast, synchronous)
++        try {
++            Closer closer = new Closer();
++
++            if (mInputSurface != null) {
++                closer.register(mInputSurface::release);
++            }
++            if (mVirtualDisplay != null) {
++                closer.register(mVirtualDisplay::release);
+             }
+-        });
+-        closer.register(this::stopInternalAudioRecording);
++            if (mMediaProjection != null) {
++                closer.register(() -> {
++                    if (stopReason == StopReason.STOP_UNKNOWN) {
++                        mMediaProjection.stop();
++                    } else {
++                        mMediaProjection.stop(stopReason);
++                    }
++                });
++            }
++            closer.register(this::stopInternalAudioRecording);
++            closer.close();
++            Log.d(TAG, "Display resources released successfully");
++        } catch (IOException e) {
++            Log.e(TAG, "Error releasing display resources", e);
++        }
+ 
+-        closer.close();
++        mMediaProjection = null;
++        mInputSurface = null;
++        mVirtualDisplay = null;
+ 
++        // PHASE 2: Stop MediaRecorder ASYNCHRONOUSLY
++        // Create final reference for use in inner class
++        final MediaRecorder recorderToStop = mMediaRecorder;
+         mMediaRecorder = null;
+-        mMediaProjection = null;
+ 
+-        Log.d(TAG, "end recording");
++        if (recorderToStop != null) {
++            new Thread("ScreenRecordStop") {
++                @Override
++                public void run() {
++                    boolean success = false;
++                    try {
++                        Log.d(TAG, "Stopping MediaRecorder on background thread");
++                        long startTime = System.currentTimeMillis();
++                        recorderToStop.stop();
++                        long duration = System.currentTimeMillis() - startTime;
++                        Log.d(TAG, "MediaRecorder.stop() took " + duration + "ms");
++                        recorderToStop.release();
++                        Log.d(TAG, "MediaRecorder released successfully");
++                        success = true;
++                    } catch (RuntimeException e) {
++                        Log.e(TAG, "Error stopping MediaRecorder", e);
++                        try {
++                            recorderToStop.release();
++                        } catch (Exception releaseError) {
++                            Log.e(TAG, "Error releasing MediaRecorder", releaseError);
++                        }
++                    } finally {
++                        // Notify callback on handler thread
++                        if (callback != null) {
++                            final boolean finalSuccess = success;
++                            mHandler.post(() -> {
++                                Log.d(TAG, "Calling onRecorderStopped callback, success=" + finalSuccess);
++                                callback.onRecorderStopped(finalSuccess);
++                            });
++                        }
++                    }
++                }
++            }.start();
++        } else {
++            // No recorder to stop, callback immediately
++            Log.d(TAG, "No MediaRecorder to stop");
++            if (callback != null) {
++                mHandler.post(() -> callback.onRecorderStopped(true));
++            }
++        }
++        Log.d(TAG, "end() returning immediately - recorder stopping in background");
+     }
+ 
+     @Override
+@@ -402,8 +462,10 @@ public class ScreenMediaRecorder extends MediaProjection.Callback {
+         if (mAudioSource == MIC_AND_INTERNAL || mAudioSource == INTERNAL) {
+             try {
+                 Log.d(TAG, "muxing recording");
+-                File file = File.createTempFile("temp", ".mp4",
+-                        mContext.getCacheDir());
++                String uniqueMuxPrefix = "temp_muxed_" + System.currentTimeMillis() + "_";
++                File file = File.createTempFile(uniqueMuxPrefix, ".mp4",
++                mContext.getCacheDir());
++                Log.d(TAG, "Muxing to temp file: " + file.getAbsolutePath());
+                 mMuxer = new ScreenRecordingMuxer(MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4,
+                         file.getAbsolutePath(),
+                         mTempVideoFile.getAbsolutePath(),
+@@ -465,11 +527,21 @@ public class ScreenMediaRecorder extends MediaProjection.Callback {
+         protected SavedRecording(Uri uri, File file, Size thumbnailSize) {
+             mUri = uri;
+             try {
+-                Bitmap thumbnailBitmap = ThumbnailUtils.createVideoThumbnail(
+-                        file, thumbnailSize, null);
+-                mThumbnailIcon = Icon.createWithBitmap(thumbnailBitmap);
++                if (file != null && file.exists()) {
++                    Bitmap thumbnailBitmap = ThumbnailUtils.createVideoThumbnail(
++                            file, thumbnailSize, null);
++                    if (thumbnailBitmap != null) {
++                        mThumbnailIcon = Icon.createWithBitmap(thumbnailBitmap);
++                    } else {
++                        Log.w(TAG, "Thumbnail bitmap is null");
++                    }
++                } else {
++                    Log.w(TAG, "Video file not found for thumbnail: " + file);
++                }
+             } catch (IOException e) {
+                 Log.e(TAG, "Error creating thumbnail", e);
++            } catch (Exception e) {
++                Log.e(TAG, "Unexpected error creating thumbnail", e);
+             }
+         }
+ 
+-- 
+2.50.0.173.g8b6f19ccfc
+
